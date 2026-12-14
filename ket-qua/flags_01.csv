@@ -1,0 +1,5 @@
+seq,kind,cam,track_id,frame_from,frame_to,rule,value,checked,correct
+sequence_01,calib,cam03,,8,19,calib_step,1.10 deg,,
+sequence_01,label,,3,10,19,size_drift,25% vs first frames,,
+sequence_01,calib,cam03,,8,19,calib_cusum,+16.8 px; k=3.0 h=13.1; alarm=8,,
+sequence_01,calib,cam03,,8,19,extrinsic_step,0.90 deg vs frame 0,,

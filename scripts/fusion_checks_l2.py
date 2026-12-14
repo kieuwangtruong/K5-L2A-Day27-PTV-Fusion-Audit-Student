@@ -12,18 +12,22 @@ import argparse
 import csv
 import json
 import math
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
 import yaml
 
-from day27_geometry import points_in_box, project_box, read_pcd_xyz, velo_to_cam
+from day27_geometry import local_points_in_box, points_in_box, project_box, read_pcd_xyz, velo_to_cam
 
 DEFAULTS = {
     "calib_deg": 0.5, "calib_min_frames": 3, "moving_px": 6.0, "moving_speed_ms": 1.0,
     "size_cv": 0.05, "yaw_jump_deg": 120, "v_max_car_ms": 50, "no_support_frames": 3,
     "min_points": 10, "match_gate_px": 120,
     "car_size_range": {"l": [3.0, 6.0], "w": [1.4, 2.3], "h": [1.2, 2.2]},
+    "cusum_base_frames": 5, "cusum_h_factor": 1.5,
+    "lag_frames": 3, "lag_min_pairs": 12, "lag_gain_px": 3.0, "lag_gain_fraction": 0.5,
+    "swap_cross_m": 0.5, "support_length_ratio": 0.75,
     "rules_on": ["calib_step", "moving_only", "size_plausible", "size_drift", "implied_speed", "no_support"],
 }
 RULES = {}
@@ -204,6 +208,147 @@ def no_support(ctx):
     return out
 
 
+@rule("calib_cusum")
+def calib_cusum(ctx):
+    """Locate a sustained increase in parked-object residuals after a clean baseline."""
+    th, out = ctx["th"], []
+    for cam, intrinsic in ctx["calib"]["intrinsic"].items():
+        per_frame = {}
+        for row in ctx["residuals"]:
+            if row["cam"] == cam and not row["moving"]:
+                per_frame.setdefault(row["frame"], []).append(row["px"])
+        frames = sorted(per_frame)
+        baseline_frames = frames[:th["cusum_base_frames"]]
+        if len(baseline_frames) < th["cusum_base_frames"]:
+            continue
+        medians = {f: np.median(values) for f, values in per_frame.items()}
+        sample = np.array([medians[f] for f in baseline_frames])
+        baseline = np.median(sample)
+        tolerance = intrinsic[0][0] * math.tan(math.radians(th["calib_deg"]))
+        k = max(tolerance / 4, 3 * 1.4826 * np.median(np.abs(sample - baseline)))
+        h = th["cusum_h_factor"] * tolerance
+        differences = {f: medians[f] - baseline for f in frames[len(baseline_frames):]}
+        for start, end in runs([f for f, delta in differences.items() if delta > k], th["calib_min_frames"]):
+            delta = np.array([differences[f] for f in range(start, end + 1)])
+            crossed = np.flatnonzero(np.cumsum(delta - k) > h)
+            if len(crossed) and np.median(delta) > tolerance:
+                value = f"+{np.median(delta):.1f} px; k={k:.1f} h={h:.1f}; alarm={start + crossed[0]}"
+                out.append(flag(ctx, "calib", "calib_cusum", value, cam, "", start, end))
+    return out
+
+
+@rule("extrinsic_step")
+def extrinsic_step(ctx):
+    """Cross-check the optical residual with the supplied extrinsic rotation log."""
+    th, out = ctx["th"], []
+    for cam, mounts in ctx["calib"]["cam_to_velo_by_frame"].items():
+        rotations = np.asarray(mounts)[:, :3, :3]
+        cosines = (np.trace(rotations[0].T @ rotations, axis1=1, axis2=2) - 1) / 2
+        angles = np.degrees(np.arccos(np.clip(cosines, -1, 1)))
+        for start, end in runs(np.flatnonzero(angles > th["calib_deg"]), th["calib_min_frames"]):
+            value = f"{np.median(angles[start:end+1]):.2f} deg vs frame 0"
+            out.append(flag(ctx, "calib", "extrinsic_step", value, cam, "", start, end))
+    return out
+
+
+def lag_samples(ctx, cam):
+    """Compare the same visible moving-object samples for every candidate frame shift."""
+    th, calib = ctx["th"], ctx["calib"]
+    size = np.array(calib["image_size"])
+    K = calib["intrinsic"][cam]
+    shifts = range(-th["lag_frames"], th["lag_frames"] + 1)
+    tracks = {tid: {r["frame"]: r for r in rows} for tid, rows in ctx["tracks"].items()
+              if ctx["speeds"][tid] > th["moving_speed_ms"]}
+    samples = []
+    for frame, cam_dets in sorted(ctx["dets"].items()):
+        detections = np.asarray(cam_dets.get(cam, []))
+        if not len(detections):
+            continue
+        centers = (detections[:, :2] + detections[:, 2:]) / 2
+        extrinsic = velo_to_cam(calib["cam_to_velo_by_frame"][cam][frame])
+        for tid, track in tracks.items():
+            if any(frame + shift not in track for shift in shifts):
+                continue
+            errors = []
+            for shift in shifts:
+                box = project_box(track[frame + shift], K, extrinsic, size)
+                if box is None:
+                    break
+                center = (np.asarray(box[:2]) + box[2:]) / 2
+                if np.any(center < 0) or np.any(center > size):
+                    break
+                errors.append(np.linalg.norm(centers - center, axis=1).min())
+            if len(errors) == len(shifts) and max(errors) <= th["match_gate_px"]:
+                samples.append((frame, tid, errors))
+    return samples
+
+
+@rule("sync_lag")
+def sync_lag(ctx):
+    """Flag a repeatable improvement when the camera is matched to shifted LiDAR frames."""
+    th, out = ctx["th"], []
+    for cam in ctx["calib"]["intrinsic"]:
+        samples = lag_samples(ctx, cam)
+        if len(samples) < th["lag_min_pairs"] or len({tid for _, tid, _ in samples}) < 2:
+            continue
+        medians = np.median([values for _, _, values in samples], axis=0)
+        best = int(np.argmin(medians))
+        zero = th["lag_frames"]
+        gain = medians[zero] - medians[best]
+        if gain >= max(th["lag_gain_px"], th["lag_gain_fraction"] * medians[zero]):
+            frames = [frame for frame, _, _ in samples]
+            value = f"{best-zero:+d} frames; {medians[zero]:.1f}->{medians[best]:.1f} px; n={len(samples)}"
+            out.append(flag(ctx, "sync", "sync_lag", value, cam, "", min(frames), max(frames)))
+    return out
+
+
+@rule("id_swap")
+def id_swap(ctx):
+    """Recognize two excessive steps whose endpoints match if track IDs are exchanged."""
+    th, out = ctx["th"], []
+    jumps = {}
+    for tid, rows in ctx["tracks"].items():
+        for prev, cur in zip(rows, rows[1:]):
+            distance = math.hypot(cur["x"] - prev["x"], cur["y"] - prev["y"])
+            dt = cur["t"] - prev["t"]
+            if cur["frame"] == prev["frame"] + 1 and dt > 0 and distance / dt > th["v_max_car_ms"]:
+                jumps.setdefault(cur["frame"], []).append((tid, prev, cur))
+    for frame, steps in sorted(jumps.items()):
+        for (a, a0, a1), (b, b0, b1) in combinations(steps, 2):
+            cross = max(math.hypot(a0["x"] - b1["x"], a0["y"] - b1["y"]),
+                        math.hypot(b0["x"] - a1["x"], b0["y"] - a1["y"]))
+            if cross <= th["swap_cross_m"]:
+                out.append(flag(ctx, "label", "id_swap", f"pair={b}; cross max={cross:.2f} m",
+                                "", a, frame - 1, frame))
+    return out
+
+
+@rule("oversized_support")
+def oversized_support(ctx):
+    """Test if an out-of-range cuboid's supported length stays much smaller than its label."""
+    th, out = ctx["th"], []
+    clouds = {}
+    for tid, rows in ctx["tracks"].items():
+        ratios = {}
+        for row in rows:
+            if row["l"] <= th["car_size_range"]["l"][1]:
+                continue
+            frame = row["frame"]
+            if frame not in clouds:
+                clouds[frame] = read_pcd_xyz(ctx["dir"] / f"lidar/{frame:06d}.pcd")
+            points = clouds[frame]
+            points = points[points[:, 2] > row["z"] - row["h"] / 2 + 0.2]
+            support = local_points_in_box(points, row)
+            if len(support) >= th["min_points"]:
+                ratios[frame] = np.diff(np.quantile(support[:, 0], [0.01, 0.99]))[0] / row["l"]
+        bad = [frame for frame, ratio in ratios.items() if ratio < th["support_length_ratio"]]
+        for start, end in runs(bad, th["no_support_frames"]):
+            ratio = np.median([ratios[f] for f in range(start, end + 1)])
+            out.append(flag(ctx, "label", "oversized_support", f"support length/box={ratio:.2f}",
+                            "", tid, start, end))
+    return out
+
+
 def rule_template(ctx):
     """Copy me (branch B). Rename, add @rule("your_name") above, add the name to rules_on.
 
@@ -223,7 +368,7 @@ def rule_template(ctx):
 def track_health(ctx, path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
+        writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(["seq", "track_id", "frames", "speed_ms", "l_mean", "size_cv", "max_yaw_jump_deg",
                          "median_residual_px"])
         for tid, rows in sorted(ctx["tracks"].items()):
@@ -254,7 +399,7 @@ def main():
         flags = [f for name in th["rules_on"] for f in RULES[name](ctx)]
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         with open(args.out, "w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(flag(ctx, "", "", "").keys()))
+            writer = csv.DictWriter(handle, fieldnames=list(flag(ctx, "", "", "").keys()), lineterminator="\n")
             writer.writeheader()
             writer.writerows(flags)
         print(f"{ctx['seq']}: {len(flags)} flags -> {args.out}")

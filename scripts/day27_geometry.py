@@ -97,9 +97,14 @@ def write_pcd_xyz(path, points):
         handle.write(header.encode() + points.tobytes())
 
 
-def points_in_box(points, box, margin=0.1):
-    """Count LiDAR points inside a cuboid (with a small margin)."""
+def local_points_in_box(points, box, margin=0.1):
+    """Return the supporting points in the cuboid's coordinate system."""
     rot = euler_xyz(0.0, 0.0, box["yaw"])
     local = (points - [box["x"], box["y"], box["z"]]) @ rot
     half = np.array([box["l"], box["w"], box["h"]]) / 2 + margin
-    return int((np.abs(local) <= half).all(1).sum())
+    return local[(np.abs(local) <= half).all(1)]
+
+
+def points_in_box(points, box, margin=0.1):
+    """Count LiDAR points inside a cuboid (with a small margin)."""
+    return len(local_points_in_box(points, box, margin))

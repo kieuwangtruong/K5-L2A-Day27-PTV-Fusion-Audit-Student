@@ -1,0 +1,21 @@
+# Day 27, PTV, nhánh C. Ước lượng trên 41 track của sequence 01–04.
+calib_deg: 0.5          # tiêu chí lô; tương đương 8,73 px tại tâm ảnh khi fx=1000
+calib_min_frames: 3     # lý do: tiêu chí lô yêu cầu 3 frame liền; cam03 seq01 có 12 frame liên tục vượt ngưỡng
+moving_px: 6.0          # lý do: seq02 có chênh lệch cao nhất 4,5 px; cam05 seq03 có 10 frame liền từ 6,3 px trở lên
+moving_speed_ms: 1.0    # lý do: track đỗ/chậm 0–0,75 m/s, track chạy 6,77–13,36 m/s trong bảng sức khỏe
+size_cv: 0.05          # lý do: 40/41 track có CV tối đa 0,021; track 3 seq01 có CV 0,1111. Luật dùng 2× ngưỡng so với 3 frame đầu
+yaw_jump_deg: 120      # lý do: 40/41 track có bước yaw lớn nhất 0°; track 2 seq03 có bước 180°
+v_max_car_ms: 50       # lý do: 39/41 track có bước tốc độ tối đa không quá 14,07 m/s; hai track 4 và 6 seq03 đạt khoảng 84 m/s
+no_support_frames: 3   # lý do: track 90 seq04 có 8 frame liên tiếp 0 điểm; giữ tối thiểu 3 frame để tránh một frame rỗng lẻ
+min_points: 10        # lý do: track 90 có 0 điểm cả 8 frame; các track còn lại có ít nhất 336 điểm trên sàn mỗi frame
+match_gate_px: 120    # cổng ghép ứng viên từ kit; đánh giá độ lệch trên các cặp quan sát được
+car_size_range: {l: [3.0, 6.0], w: [1.4, 2.3], h: [1.2, 2.2]} # lý do: 40/41 track có chiều dài trung bình 4,21–4,90 m; track 5 seq04 dài 9,50 m
+cusum_base_frames: 5  # lý do: 5 frame đầu của xe đỗ đủ để ước lượng mức nền trước bước nhảy cam03 seq01 tại frame 8
+cusum_h_factor: 1.5   # lý do: ngưỡng tích lũy 13,09 px với fx=1000; so với độ tăng khoảng 17 px ở cam03 seq01
+lag_frames: 3        # lý do: quét ±0,3 s (10 Hz), bao trùm mức 0,2 s quan sát trên cam05 seq03
+lag_min_pairs: 12    # lý do: cần nhiều cặp quan sát được qua cả bảy dịch frame; mẫu cam05 seq03 có 38 cặp trước cổng ghép
+lag_gain_px: 3.0     # lý do: yêu cầu giảm hơn mức nhiễu detection khoảng 1 px; cam05 seq03 giảm hơn 6 px
+lag_gain_fraction: 0.5 # lý do: yêu cầu giảm tối thiểu một nửa so với căn chỉnh 0 frame; cam05 seq03 giảm khoảng 81%
+swap_cross_m: 0.5    # lý do: cao hơn bước điển hình dưới 0,15 m của xe đỗ, thấp hơn nhiều so với bước 8,44 m ở hai track seq03
+support_length_ratio: 0.75 # lý do: chiều dài điểm hỗ trợ track 5 seq04 khoảng 4,77/9,50 m ở frame 10
+rules_on: [calib_step, moving_only, size_plausible, size_drift, implied_speed, no_support, calib_cusum, extrinsic_step, sync_lag, id_swap, oversized_support]
